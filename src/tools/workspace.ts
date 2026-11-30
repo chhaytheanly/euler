@@ -65,6 +65,11 @@ const SENSITIVE_PATTERNS: RegExp[] = [
   /(^|\/)credentials\.json$/i,
   /(^|\/)secrets?\.(json|ya?ml|toml|ini)$/i,
   /(^|\/)(id_rsa|id_dsa|id_ecdsa|id_ed25519)(\.pub)?$/i,
+  /(^|\/)(id_ecdsa_sk|id_ed25519_sk)(\.pub)?$/i,
+  /(^|\/)[^/]+\.(pem|key|p12|pfx|kdbx|gpg|age|ppk)$/i,
+  /(^|\/)\.kube\/config$/i,
+  /(^|\/)\.docker\/config\.json$/i,
+  /(^|\/)\.git-credentials$/i,
   /(^|\/)\.env\.local$/i
 ];
 
