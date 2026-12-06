@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { ToolDefinition } from "../../src/interfaces/type";
 import {
+  BridgeMessage,
   buildPrompt,
   buildToolInstructions,
   chatChunk,
@@ -33,6 +34,39 @@ test("extractToolCalls holds a partial fence as pending", () => {
   assert.equal(result.cleanText, "Working…\n");
   assert.equal(result.pending, "```euler-to");
   assert.equal(result.toolCalls.length, 0);
+});
+
+test("re-parsing a streamed answer keeps tool call ids stable", () => {
+  const first =
+    'Working…\n```euler-tool\n{"name":"read_file","arguments":{"path":"a.ts"}}\n```';
+  const second = `${first}\n\nNow checking the next file.`;
+
+  const a = extractToolCalls(first);
+  const b = extractToolCalls(second);
+
+  assert.equal(a.toolCalls.length, 1);
+  assert.equal(b.toolCalls.length, 1);
+  assert.equal(a.toolCalls[0].id, b.toolCalls[0].id);
+  assert.equal(a.toolCalls[0].name, b.toolCalls[0].name);
+});
+
+test("identical tool calls in one answer stay distinct", () => {
+  const block =
+    '```euler-tool\n{"name":"list_files","arguments":{"path":"src"}}\n```';
+  const result = extractToolCalls(`${block}\n${block}`);
+
+  assert.equal(result.toolCalls.length, 2);
+  assert.notEqual(result.toolCalls[0].id, result.toolCalls[1].id);
+});
+
+test("tool blocks accept common argument aliases", () => {
+  const result = extractToolCalls(
+    '```euler-tool\n{"tool":"read_file","parameters":{"path":"a.ts"}}\n```'
+  );
+
+  assert.equal(result.toolCalls.length, 1);
+  assert.equal(result.toolCalls[0].name, "read_file");
+  assert.equal(result.toolCalls[0].arguments, '{"path":"a.ts"}');
 });
 
 test("normal Markdown code fences are preserved", () => {
@@ -148,6 +182,50 @@ test("buildPrompt includes conversation roles and tool results", () => {
   assert.match(prompt, /User: Read the file/);
   assert.match(prompt, /read_file\(\{"path":"a\.ts"\}\)/);
   assert.match(prompt, /Tool result \(read_file\): file body/);
+});
+
+test("buildPrompt compacts oversized tool results instead of stalling Qwen", () => {
+  const huge = "x".repeat(50_000);
+  const prompt = buildPrompt(
+    [
+      { role: "system", content: "You are euler." },
+      { role: "user", content: "Read the file" },
+      { role: "tool", name: "read_file", content: huge },
+      { role: "user", content: "Now summarize it" }
+    ],
+    "TOOL CALLING:",
+    { maxChars: 12_000, maxMessageChars: 8_000 }
+  );
+
+  assert.ok(prompt.length <= 12_000, `prompt was ${prompt.length} chars`);
+  assert.match(prompt, /characters omitted by the bridge/);
+  assert.match(prompt, /User: Now summarize it/);
+});
+
+test("buildPrompt drops the oldest results before the latest turn", () => {
+  const tool = (name: string): BridgeMessage => ({
+    role: "tool",
+    name,
+    content: "y".repeat(4_000)
+  });
+  const prompt = buildPrompt(
+    [
+      { role: "system", content: "You are euler." },
+      { role: "user", content: "first request" },
+      tool("old_one"),
+      tool("old_two"),
+      tool("old_three"),
+      tool("old_four"),
+      { role: "user", content: "latest request" }
+    ],
+    "",
+    { maxChars: 10_000, maxMessageChars: 4_200 }
+  );
+
+  assert.ok(prompt.length <= 10_000, `prompt was ${prompt.length} chars`);
+  assert.match(prompt, /User: latest request/);
+  assert.doesNotMatch(prompt, /Tool result \(old_one\)/);
+  assert.match(prompt, /Earlier conversation was compacted/);
 });
 
 test("SSE chunks use the OpenAI-compatible shape", () => {

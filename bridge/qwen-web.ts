@@ -29,10 +29,24 @@ const PROFILE =
   process.env.QWEN_BRIDGE_PROFILE ??
   join(homedir(), ".config", "euler", "qwen-web");
 const PROFILE_DIR = process.env.QWEN_BRIDGE_PROFILE_DIR?.trim();
-const TIMEOUT = Number(
-  process.env.QWEN_BRIDGE_TIMEOUT_MS ?? 120_000
+
+function envNumber(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+const TIMEOUT = envNumber("QWEN_BRIDGE_TIMEOUT_MS", 120_000);
+const IDLE = envNumber("QWEN_BRIDGE_IDLE_MS", 90_000);
+const POLL = envNumber("QWEN_BRIDGE_POLL_MS", 250);
+const MAX_PROMPT_CHARS = envNumber(
+  "QWEN_BRIDGE_MAX_PROMPT_CHARS",
+  60_000
 );
-const POLL = Number(process.env.QWEN_BRIDGE_POLL_MS ?? 250);
+const MAX_MESSAGE_CHARS = envNumber(
+  "QWEN_BRIDGE_MAX_MESSAGE_CHARS",
+  12_000
+);
 const LOGIN = process.argv.includes("--login");
 const HEADLESS =
   process.env.QWEN_BRIDGE_HEADLESS === "0"
@@ -63,6 +77,14 @@ const THINKING =
 const STOP =
   process.env.QWEN_BRIDGE_STOP ??
   'button[aria-label*="Stop"], button[title*="Stop"], [data-testid="stop"]';
+const ERROR =
+  process.env.QWEN_BRIDGE_ERROR ??
+  [
+    '[class*="error-message"]',
+    '[class*="toast-error"]',
+    '[class*="ant-message-error"]',
+    '[role="alert"]'
+  ].join(", ");
 const NEW_CHAT =
   process.env.QWEN_BRIDGE_NEW_CHAT ??
   'button[aria-label*="New chat"], [data-testid="new-chat"]';
@@ -284,6 +306,8 @@ async function sendPrompt(
 
   const baselineCount = await page.locator(ANSWER).count();
   const baselineText = await readText(page, ANSWER, true);
+  const baselineError = await readText(page, ERROR, true);
+  let lastErrorCheck = 0;
 
   debug(`sending ${prompt.length} chars; baseline answers=${baselineCount}`);
   await fillComposer(page, composer, prompt);
@@ -297,6 +321,8 @@ async function sendPrompt(
   let text = "";
   let reasoning = "";
   let stable = 0;
+  let reasoningStable = 0;
+  let lastProgress = Date.now();
   const started = Date.now();
 
   while (Date.now() - started < TIMEOUT) {
@@ -314,6 +340,7 @@ async function sendPrompt(
       onText(currentText.slice(text.length));
       text = currentText;
       stable = 0;
+      lastProgress = Date.now();
     } else {
       stable += 1;
     }
@@ -323,12 +350,54 @@ async function sendPrompt(
     if (currentReasoning.length > reasoning.length) {
       onReasoning(currentReasoning.slice(reasoning.length));
       reasoning = currentReasoning;
+      reasoningStable = 0;
+      lastProgress = Date.now();
+    } else {
+      reasoningStable += 1;
+    }
+
+    // Surface a Qwen-side error (quota, login, oversized input) instead of
+    // waiting for the full timeout with the UI stuck on "thinking".
+    if (Date.now() - lastErrorCheck >= 2_000) {
+      lastErrorCheck = Date.now();
+      const uiError = (await readText(page, ERROR, true)).trim();
+
+      if (uiError && uiError !== baselineError) {
+        throw new Error(`Qwen web error: ${uiError.slice(0, 500)}`);
+      }
     }
 
     const generating = (await page.locator(STOP).count()) > 0;
 
     if (!generating && stable >= 6 && text.length > 0) {
       break;
+    }
+
+    // The stop button is unreliable across Qwen UI versions. If neither the
+    // answer nor a thinking block has changed for a few seconds and there is
+    // still no answer, fail with a useful message instead of a long hang.
+    if (
+      !generating &&
+      text.length === 0 &&
+      stable >= 40 &&
+      reasoningStable >= 40
+    ) {
+      throw new Error(
+        reasoning.length > 0
+          ? "Qwen produced reasoning but no answer text. Disable thinking in " +
+            "the Qwen web UI, or update QWEN_BRIDGE_ANSWER for the current DOM."
+          : "No answer appeared in the web UI. Check QWEN_BRIDGE_ANSWER " +
+            "(set QWEN_BRIDGE_DEBUG=1 to see what the bridge reads)."
+      );
+    }
+
+    if (Date.now() - lastProgress > IDLE) {
+      throw new Error(
+        `Qwen stopped producing new output for ${Math.round(
+          IDLE / 1000
+        )}s. The prompt was ${prompt.length} chars; lower ` +
+          "QWEN_BRIDGE_MAX_PROMPT_CHARS or update the Qwen DOM selectors."
+      );
     }
 
     await page.waitForTimeout(POLL);
@@ -338,8 +407,11 @@ async function sendPrompt(
 
   if (text.length === 0) {
     throw new Error(
-      "No answer appeared in the web UI. Check QWEN_BRIDGE_ANSWER " +
-        "(set QWEN_BRIDGE_DEBUG=1 to see what the bridge reads)."
+      reasoning.length > 0
+        ? "Qwen only returned thinking output and no answer. Disable thinking " +
+          "in the Qwen web UI, or check QWEN_BRIDGE_ANSWER."
+        : "No answer appeared in the web UI. Check QWEN_BRIDGE_ANSWER " +
+          "(set QWEN_BRIDGE_DEBUG=1 to see what the bridge reads)."
     );
   }
 
@@ -348,13 +420,21 @@ async function sendPrompt(
 
 /** Snapshot of the live page, used to map DOM selectors when Qwen changes. */
 async function domSnapshot(page: Page): Promise<unknown> {
-  const selectors = ["COMPOSER", "ANSWER", "THINKING", "STOP", "NEW_CHAT"] as const;
+  const selectors = [
+    "COMPOSER",
+    "ANSWER",
+    "THINKING",
+    "STOP",
+    "NEW_CHAT",
+    "ERROR"
+  ] as const;
   const selectorValues: Record<string, string> = {
     COMPOSER,
     ANSWER,
     THINKING,
     STOP,
-    NEW_CHAT
+    NEW_CHAT,
+    ERROR
   };
   const counts: Record<string, number> = {};
 
@@ -502,9 +582,19 @@ async function main(): Promise<void> {
 
     const model = body.model || "qwen-web";
     const id = `chatcmpl-${Date.now().toString(36)}`;
+    const tools = normalizeTools(body);
     const prompt = buildPrompt(
       body.messages,
-      buildToolInstructions(normalizeTools(body))
+      buildToolInstructions(tools),
+      {
+        maxChars: MAX_PROMPT_CHARS,
+        maxMessageChars: MAX_MESSAGE_CHARS
+      }
+    );
+
+    debug(
+      `request tools=${tools.length} messages=${body.messages.length} ` +
+        `prompt=${prompt.length} chars`
     );
     const controller = new AbortController();
     response.on("close", () => {
