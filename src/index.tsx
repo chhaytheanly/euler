@@ -447,6 +447,7 @@ async function runLogin(providerArg?: string): Promise<void> {
   }
 }
 
+
 async function runLogout(providerArg?: string): Promise<void> {
   const { id, provider } = await requireProvider(providerArg);
 
