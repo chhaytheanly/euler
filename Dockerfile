@@ -20,7 +20,7 @@ COPY infra/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN chmod +x /usr/local/bin/entrypoint.sh 
 
-# Exit Root
+# Exit Root Privilage
 
 RUN addgroup -S appgroup \
     && adduser -S user -G appgroup \
