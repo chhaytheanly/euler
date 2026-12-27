@@ -14,6 +14,7 @@ import {
   capOutput,
   formatLineRange,
   getWorkspaceRoot,
+  isSensitiveRelative,
   readTextFile,
   resolveWorkspacePath,
   splitLines,
@@ -731,7 +732,7 @@ const gitStatus: ToolImplementation = {
 const gitDiff: ToolImplementation = {
   name: "git_diff",
   description:
-    "Show the workspace Git diff. Use path to limit the diff to one file, or staged to inspect staged changes.",
+    "Show the workspace Git diff. Use path to limit the diff to one file, or staged to inspect staged changes. Secret files such as .env are left out.",
   inputSchema: schema({
     path: {
       type: "string",
@@ -758,29 +759,62 @@ const gitDiff: ToolImplementation = {
 
     const path = optionalString(args, "path");
     const staged = optionalBoolean(args, "staged") ?? false;
-    const gitArgs = ["diff", "--no-color"];
+    // Paths must be repository-relative to line up with the ":(top)" excludes,
+    // whatever the user's diff.relative setting is. Renames and inline submodule
+    // diffs would show a secret file's content under another path.
+    const gitArgs = [
+      "-c",
+      "diff.relative=false",
+      "diff",
+      "--no-color",
+      "--no-renames",
+      "--submodule=short"
+    ];
 
     if (staged) {
       gitArgs.push("--staged");
     }
 
-    if (path) {
-      const resolved = await resolveWorkspacePath(path);
-      gitArgs.push("--", resolved.relative);
+    const pathspec = path
+      ? (await resolveWorkspacePath(path)).relative
+      : ":(top)";
+    const failure = (stderr: string): ToolOutput => ({
+      content: capOutput(stderr.trim() || "git diff failed."),
+      isError: true
+    });
+
+    const changed = await gitResult(
+      [...gitArgs, "--name-only", "-z", "--", pathspec],
+      context
+    );
+
+    if (changed.code !== 0) {
+      return failure(changed.stderr);
     }
 
-    const result = await gitResult(gitArgs, context);
+    const secrets = [
+      ...new Set(changed.stdout.split("\0").filter(isSensitiveRelative))
+    ];
+    const result = await gitResult(
+      [
+        ...gitArgs,
+        "--",
+        pathspec,
+        ...secrets.map((secret) => `:(top,exclude,literal)${secret}`)
+      ],
+      context
+    );
 
     if (result.code !== 0) {
-      return {
-        content: capOutput(
-          result.stderr.trim() || "git diff failed."
-        ),
-        isError: true
-      };
+      return failure(result.stderr);
     }
 
-    return capOutput(result.stdout.trim() || "No changes.");
+    const note =
+      secrets.length > 0
+        ? `[${secrets.length} changed secret file(s) hidden]\n`
+        : "";
+
+    return capOutput(note + (result.stdout.trim() || "No changes."));
   }
 };
 
@@ -1070,7 +1104,7 @@ const editFileTool: ToolImplementation = {
 
     const next = replaceAll
       ? original.split(oldText).join(newText)
-      : original.replace(oldText, newText);
+      : original.replace(oldText, () => newText);
 
     return patchPreview(resolved.relative, original, next);
   },
@@ -1108,7 +1142,7 @@ const editFileTool: ToolImplementation = {
 
     const next = replaceAll
       ? original.split(oldText).join(newText)
-      : original.replace(oldText, newText);
+      : original.replace(oldText, () => newText);
 
     assertNotAborted(context.signal);
     await recordBackup(resolved.absolute, resolved.relative);
@@ -1277,7 +1311,7 @@ const multiEditTool: ToolImplementation = {
 
       const next = replaceAll
         ? group.content.split(oldText).join(newText)
-        : group.content.replace(oldText, newText);
+        : group.content.replace(oldText, () => newText);
 
       if (next !== group.content) {
         group.changed = true;

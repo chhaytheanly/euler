@@ -105,7 +105,8 @@ function normalizeRelative(root: string, absolute: string): string {
   return relative(root, absolute).split(sep).join("/");
 }
 
-function isSensitiveRelative(relativePath: string): boolean {
+/** Whether a "/"-separated relative path looks like a secret or repo metadata. */
+export function isSensitiveRelative(relativePath: string): boolean {
   if (!relativePath) {
     return false;
   }

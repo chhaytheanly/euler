@@ -41,11 +41,6 @@ export function ApprovalPanel({
 
     if (input.toLowerCase() === "n") {
       onResolve(false);
-      return;
-    }
-
-    if (key.return) {
-      onResolve(true);
     }
   });
 
