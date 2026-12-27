@@ -1,6 +1,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -12,7 +13,7 @@ const previousCwd = process.cwd();
 process.env.EULER_CONFIG_DIR = configDir;
 process.chdir(sandbox);
 
-const { executeToolCall } = await import("../tools/index");
+const { executeToolCall, findTool } = await import("../tools/index");
 const { undoLastBackup } = await import("../tools/journal");
 
 after(async () => {
@@ -144,4 +145,107 @@ test("undo removes a file created with create_file", async () => {
   const undone = await undoLastBackup();
   assert.match(undone ?? "", /removed temp\/new\.txt/);
   await assert.rejects(readFile(join(sandbox, "temp/new.txt")));
+});
+
+// "$$", "$&", "$`" and "$'" are special in String.prototype.replace.
+const DOLLARS = "a $$ b $& c $` d $' e";
+
+test("edit_file inserts replacement patterns literally", async () => {
+  await call("create_file", { path: "dollars.txt", content: "x\nOLD\ny\n" });
+
+  const args = { path: "dollars.txt", oldText: "OLD", newText: DOLLARS };
+  const preview = await findTool("edit_file")?.preview?.(args, sandbox);
+  assert.ok(preview?.includes(`+${DOLLARS}`));
+
+  const edited = await call("edit_file", args);
+  assert.equal(edited.ok, true);
+  assert.equal(
+    await readFile(join(sandbox, "dollars.txt"), "utf8"),
+    `x\n${DOLLARS}\ny\n`
+  );
+});
+
+test("multi_edit inserts replacement patterns literally", async () => {
+  await call("create_file", { path: "dollars2.txt", content: "x\nOLD\ny\n" });
+
+  const edited = await call("multi_edit", {
+    edits: [{ path: "dollars2.txt", oldText: "OLD", newText: DOLLARS }]
+  });
+  assert.equal(edited.ok, true);
+  assert.equal(
+    await readFile(join(sandbox, "dollars2.txt"), "utf8"),
+    `x\n${DOLLARS}\ny\n`
+  );
+});
+
+function git(...args: string[]): void {
+  execFileSync(
+    "git",
+    [
+      "-c", "user.name=test",
+      "-c", "user.email=test@example.invalid",
+      "-c", "commit.gpgsign=false",
+      ...args
+    ],
+    { cwd: sandbox, stdio: "pipe" }
+  );
+}
+
+test("git_diff hides tracked secret files", async () => {
+  const secrets = [".env", "pkg/.env.production", "pkg/Server.PEM"];
+  const visible = [".env.example", "pkg/app.txt"];
+  const writeAll = async (label: string) => {
+    for (const path of secrets) {
+      await writeFile(join(sandbox, path), `HIDDEN_${label}\n`);
+    }
+    for (const path of visible) {
+      await writeFile(join(sandbox, path), `VISIBLE_${label}\n`);
+    }
+  };
+
+  git("init", "-q");
+  await mkdir(join(sandbox, "pkg"), { recursive: true });
+  await writeAll("one");
+  git("add", "-f", ...secrets, ...visible);
+  git("commit", "-q", "-m", "init");
+  await writeAll("two");
+
+  const check = async (args: Record<string, unknown>, shown: string[]) => {
+    const result = await call("git_diff", args);
+    assert.equal(result.ok, true);
+    assert.doesNotMatch(result.content, /HIDDEN_/);
+    assert.match(result.content, /secret file\(s\) hidden/);
+    for (const path of shown) {
+      assert.ok(result.content.includes(`+++ b/${path}`), path);
+    }
+  };
+
+  await check({}, visible);
+  await check({ path: "pkg" }, ["pkg/app.txt"]);
+
+  git("add", "-u");
+  await check({ staged: true }, visible);
+  await check({ staged: true, path: "pkg" }, ["pkg/app.txt"]);
+
+  const direct = await call("git_diff", { path: ".env" });
+  assert.equal(direct.ok, false);
+  assert.match(direct.content, /blocked/);
+});
+
+test("git_diff does not leak a secret through a rename", async () => {
+  const lines = Array.from({ length: 20 }, (_, index) => `HIDDEN_${index}`);
+  await writeFile(join(sandbox, ".env"), `${lines.join("\n")}\n`);
+  git("add", "-f", ".env");
+  git("commit", "-q", "-m", "secrets");
+
+  git("mv", ".env", "settings.txt");
+  lines[10] = "CHANGED";
+  await writeFile(join(sandbox, "settings.txt"), `${lines.join("\n")}\n`);
+  git("add", "settings.txt");
+
+  const result = await call("git_diff", { staged: true });
+  assert.equal(result.ok, true);
+  assert.match(result.content, /\+CHANGED/);
+  // The value that only ever existed in .env must not appear.
+  assert.doesNotMatch(result.content, /HIDDEN_10\b/);
 });

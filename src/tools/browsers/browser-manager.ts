@@ -1,4 +1,4 @@
-import { Browser, BrowserContext, chromium, Page } from "playwright";
+import { Browser, BrowserContext, chromium, Page } from "playwright-core";
 
 export class BrowserManager {
     private browser: Browser | null = null;
